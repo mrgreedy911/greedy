@@ -39,6 +39,11 @@
 .PARAMETER RebootDelayMinutes
     Hur många minuter en inloggad användare får på sig innan omstart. Standard 10.
 
+.PARAMETER NoShutdownWhenDone
+    Stäng inte av datorn när allt är klart. Som standard stängs datorn av när skriptet
+    körts under OOBE (före första inloggningen) och alla uppdateringar är installerade,
+    så att det syns att datorn är klar att lämnas ut.
+
 .PARAMETER Run
     Används internt av den schemalagda aktiviteten.
 
@@ -55,7 +60,8 @@ param(
     [switch]$IncludeOptionalUpdates,
     [int]$MaxRounds = 8,
     [int]$RebootDelayMinutes = 10,
-    [int]$NetworkWaitMinutes = 30
+    [int]$NetworkWaitMinutes = 30,
+    [switch]$NoShutdownWhenDone
 )
 
 $ErrorActionPreference = 'Stop'
@@ -109,10 +115,28 @@ function Set-KeepAwake {
     } catch { Write-Log "Kunde inte blockera viloläge: $($_.Exception.Message)" }
 }
 
+function Test-OobeInProgress {
+    # Sant så länge Windows inte har slutfört OOBE (första uppstarten).
+    try {
+        $state = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State' -Name ImageState -ErrorAction Stop).ImageState
+        if ($state -and $state -ne 'IMAGE_STATE_COMPLETE') { return $true }
+    } catch { }
+    try {
+        if ((Get-ItemProperty 'HKLM:\SYSTEM\Setup' -Name OOBEInProgress -ErrorAction Stop).OOBEInProgress -eq 1) { return $true }
+    } catch { }
+    return $false
+}
+
+function Test-UserLoggedOn {
+    return [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue)
+}
+
 function Wait-ForInternet {
+    # Under OOBE väntar vi utan tidsgräns - det finns ingen inloggning som kan starta om försöket.
+    $oobe = Test-OobeInProgress
     $deadline = (Get-Date).AddMinutes($NetworkWaitMinutes)
     $logged = $false
-    while ((Get-Date) -lt $deadline) {
+    while ($oobe -or (Get-Date) -lt $deadline) {
         try {
             $r = Invoke-WebRequest -Uri 'http://www.msftconnecttest.com/connecttest.txt' -UseBasicParsing -TimeoutSec 15
             if ($r.Content -like 'Microsoft Connect Test*') { return $true }
@@ -144,8 +168,7 @@ function Restart-ForUpdates {
     Set-State 'Round' $round
     Set-State 'Status' 'Running'
 
-    $userLoggedOn = [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue)
-    if ($userLoggedOn) {
+    if (Test-UserLoggedOn) {
         $delay = [Math]::Max(60, $RebootDelayMinutes * 60)
         $msg = "Windows-uppdateringar installeras på datorn. Datorn startas om automatiskt om $([int]($delay/60)) minuter. Spara ditt arbete."
     } else {
@@ -163,6 +186,11 @@ function Complete-Process {
     Set-State 'Finished' (Get-Date -Format 's')
     try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop; Write-Log 'Schemalagd aktivitet borttagen.' } catch { }
     try { Remove-Item -LiteralPath $ScriptCopy -Force -ErrorAction Stop } catch { }
+
+    if ($Status -eq 'Completed' -and -not $NoShutdownWhenDone -and (Test-OobeInProgress) -and -not (Test-UserLoggedOn)) {
+        Write-Log 'Körs under OOBE - stänger av datorn om 60 sekunder. Datorn är klar att lämnas ut.'
+        & shutdown.exe /s /t 60 /c 'Alla Windows-uppdateringar är installerade. Datorn stängs av.' /d p:2:17 | Out-Null
+    }
 }
 
 function Register-MicrosoftUpdate {
@@ -299,6 +327,7 @@ function Invoke-Setup {
     if ($SkipMicrosoftUpdate)    { $argList += '-SkipMicrosoftUpdate' }
     if ($IncludeFeatureUpdates)  { $argList += '-IncludeFeatureUpdates' }
     if ($IncludeOptionalUpdates) { $argList += '-IncludeOptionalUpdates' }
+    if ($NoShutdownWhenDone)     { $argList += '-NoShutdownWhenDone' }
 
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $action = New-ScheduledTaskAction -Execute $ps -Argument ($argList -join ' ')
@@ -379,15 +408,26 @@ function Invoke-Worker {
                 return
             }
             if ($result.Installed -eq 0) {
-                Write-Log 'Inga uppdateringar kunde installeras i denna omgång. Försöker igen vid nästa uppstart/inloggning.'
+                Write-Log 'Inga uppdateringar kunde installeras i denna omgång.'
+                if (Test-OobeInProgress) { Write-Log 'OOBE pågår - startar om och försöker igen.'; Restart-ForUpdates; return }
+                Write-Log 'Försöker igen vid nästa uppstart/inloggning.'
                 $round = [int](Get-State 'Round' 0) + 1
                 Set-State 'Round' $round
                 return
             }
         }
-        Write-Log 'Fler uppdateringar kan finnas - fortsätter vid nästa uppstart/inloggning.'
+        if ((Test-OobeInProgress) -and -not (Test-UserLoggedOn)) {
+            Write-Log 'Fler uppdateringar kan finnas - startar om och fortsätter.'
+            Restart-ForUpdates
+        } else {
+            Write-Log 'Fler uppdateringar kan finnas - fortsätter vid nästa uppstart/inloggning.'
+        }
     } catch {
         Write-Log ("Oväntat fel: {0} (0x{1:X8})" -f $_.Exception.Message, $_.Exception.HResult)
+        if ((Test-OobeInProgress) -and -not (Test-UserLoggedOn)) {
+            Write-Log 'OOBE pågår - startar om och försöker igen.'
+            try { Restart-ForUpdates } catch { }
+        }
     } finally {
         if ($owned) { $mutex.ReleaseMutex() }
         $mutex.Dispose()

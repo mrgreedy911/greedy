@@ -16,6 +16,7 @@ Paketet installerar alla tillgängliga Windows-uppdateringar på en ny dator. De
 3. Skriptet använder Windows Update Agent API, som är inbyggt i Windows. Inga externa moduler som PSWindowsUpdate behövs, och därför behövs inte heller PowerShell Gallery eller NuGet.
 
 ### Omstarter
+- **Under OOBE (före första inloggningen):** datorn startar om efter 30 sekunder när det behövs och **stängs av när allt är klart**.
 - **Ingen användare inloggad** (t.ex. under OOBE eller vid inloggningsskärmen): datorn startar om efter 30 sekunder.
 - **En användare är inloggad**: användaren får ett meddelande och datorn startar om efter 10 minuter. Tiden går att ändra med `-RebootDelayMinutes`.
 - Skriptet ger upp efter högst 8 omstarter (`-MaxRounds`), så att det inte kan fastna i en loop.
@@ -28,6 +29,7 @@ Paketet installerar alla tillgängliga Windows-uppdateringar på en ny dator. De
 | Andra Microsoft-produkter (Microsoft Update) | Ja | `-SkipMicrosoftUpdate` |
 | Valfria uppdateringar (förhandsversioner) | Nej | `-IncludeOptionalUpdates` |
 | Funktionsuppdateringar (ny Windows-version) | Nej | `-IncludeFeatureUpdates` |
+| Stäng av datorn när klar (endast under OOBE) | Ja | `-NoShutdownWhenDone` |
 
 ## Bygga .ppkg-filen
 
@@ -54,18 +56,43 @@ Paketet byggs i **Windows Configuration Designer (WCD)** på en Windows-dator. W
    - Kryptering och signering är valfritt. Paketet innehåller inga lösenord.
 8. Välj en mapp och klicka **Build**. Du får en `.ppkg`-fil och en `.cat`-fil. Det är `.ppkg`-filen som ska användas.
 
-## Installera paketet på en ny dator
+## Köra paketet under OOBE (Windows-tangenten 5 gånger) – rekommenderat
 
-Du kan använda vilket av sätten som helst:
+Det här är det rekommenderade arbetsflödet om IT ska göra klart datorn innan den lämnas ut:
 
-- **Under OOBE (första uppstarten):** sätt i ett USB-minne med `.ppkg`-filen i roten på den första OOBE-skärmen. Du kan också trycka på Windows-tangenten fem gånger och välja paketet.
-- **I Windows:** dubbelklicka på `.ppkg`-filen och godkänn, eller gå till *Inställningar → Konton → Åtkomst till arbete eller skola → Lägg till eller ta bort ett etableringspaket*.
-- **Med PowerShell (som administratör):**
+1. Anslut datorn till **nätverkskabel** och laddare. Om ni bara har Wi-Fi, se *Wi-Fi under OOBE* nedan.
+2. Starta datorn och vänta tills den första OOBE-skärmen visas (val av land/region).
+3. Sätt i USB-minnet med `.ppkg`-filen i **roten** av minnet.
+4. Tryck på **Windows-tangenten 5 gånger**. Välj **Installera etableringspaket** (*Install provisioning package*) och välj paketet.
+5. Rör inte datorn. Skriptet startar ungefär 2 minuter efter att paketet installerats. Datorn startar om flera gånger och kommer tillbaka till OOBE-skärmen efter varje omstart.
+6. **När allt är installerat stängs datorn av automatiskt.** Då är den klar att lämnas ut. Användaren startar datorn och går igenom OOBE som vanligt, med en dator som redan är uppdaterad.
+
+Bra att veta under OOBE:
+- Skriptet väntar på nätverk utan tidsgräns.
+- Om något går fel, t.ex. att en sökning misslyckas, startar skriptet om datorn och försöker igen, högst 8 gånger.
+- **Om datorn står på OOBE-skärmen länge utan att stängas av** kan du följa förloppet. Tryck **Shift+F10** (på vissa bärbara datorer **Fn+Shift+F10**) och skriv:
+  ```
+  type C:\ProgramData\AutoWindowsUpdate\Logs\AutoWindowsUpdate.log
+  ```
+  Står det `StoppedMaxRounds` i loggen gav skriptet upp. Kontrollera i så fall felkoderna i loggen.
+- Gå inte vidare i OOBE medan skriptet arbetar. Datorn startar om mitt i, och det du fyllt i går förlorat.
+- Vill du inte att datorn stängs av när den är klar lägger du till `-NoShutdownWhenDone` sist i CommandLine.
+
+### Wi-Fi under OOBE
+Om datorn inte har nätverksport kan du lägga in Wi-Fi-uppgifterna i samma provisioneringspaket. Gör det i WCD under **Runtime settings → ConnectivityProfiles → WLAN → WLANSetting**: ange SSID, säkerhetstyp och nyckel. Då ansluter datorn till nätverket när paketet installeras.
+
+Wi-Fi-lösenordet sparas i paketet. **Kryptera därför paketet** vid export (steg 7 ovan). Lösenordet anges sedan när paketet installeras.
+
+## Andra sätt att installera paketet (dator som redan är igång)
+
+- Dubbelklicka på `.ppkg`-filen och godkänn, eller gå till *Inställningar → Konton → Åtkomst till arbete eller skola → Lägg till eller ta bort ett etableringspaket*.
+- Med PowerShell som administratör:
   ```powershell
   Install-ProvisioningPackage -PackagePath .\InstallWindowsUpdates.ppkg -QuietInstall
   ```
+  Om en användare är inloggad får den en varning 10 minuter innan varje omstart. Datorn stängs **inte** av när den är klar.
 
-Räkna med **30–90 minuter och flera omstarter**, beroende på hur gammal Windows-avbildningen är och hur snabb uppkopplingen är. För att användarna ska slippa omstarterna helt kan IT installera paketet och låta datorn bli klar innan den lämnas ut.
+Räkna med **30–90 minuter och flera omstarter**, beroende på hur gammal Windows-avbildningen är och hur snabb uppkopplingen är.
 
 ## Kontrollera status
 
